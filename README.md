@@ -8,7 +8,7 @@ Uso desde otro repositorio:
 ```yaml
 jobs:
   ci:
-    uses: TU_USUARIO/examen-devops-workflows/.github/workflows/ci-java-docker.yml@main
+    uses: mirgarsan-1994/examen-devops-workflows/.github/workflows/ci-java-docker.yml@main
 ```
 
 Requisitos del repositorio que lo llama: `pom.xml` y `Dockerfile` en la raíz, y permisos
