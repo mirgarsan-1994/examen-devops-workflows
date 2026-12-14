@@ -1,0 +1,179 @@
+# Solución de referencia (NO entregar al candidato).
+# Se asume que en la raíz del repositorio están pom.xml, src/ y el Dockerfile.
+name: CI Java + Docker (reutilizable)
+
+# Workflow reutilizable: se invoca desde otro repositorio con "uses:".
+# Se ejecuta en el contexto del repositorio que lo llama (checkout, ghcr.io, etc.).
+on:
+  workflow_call:
+    inputs:
+      java-version:
+        description: Versión de Java
+        type: string
+        default: "17"
+
+# Permisos mínimos por defecto; cada job amplía solo lo que necesita
+permissions:
+  contents: read
+
+env:
+  JAVA_VERSION: ${{ inputs.java-version }}
+
+jobs:
+  # 1) Descargar el código y compilar
+  build:
+    name: Compilar
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar código
+        uses: actions/checkout@v4
+
+      - name: Preparar Java y caché de Maven
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: maven
+
+      - name: Compilar (sin tests)
+        run: mvn -B -DskipTests package
+
+      - name: Guardar el jar como artefacto del workflow
+        uses: actions/upload-artifact@v4
+        with:
+          name: holamundo-jar
+          path: target/holamundo.jar
+          if-no-files-found: error
+
+  # 2) Pruebas unitarias
+  test:
+    name: Tests unitarios
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Descargar código
+        uses: actions/checkout@v4
+
+      - name: Preparar Java y caché de Maven
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: maven
+
+      - name: Ejecutar tests
+        run: mvn -B test
+
+      - name: Subir resultados de los tests
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: surefire-reports
+          path: target/surefire-reports/
+
+  # 3) Análisis estático de seguridad / calidad (SAST) con una action: CodeQL
+  analysis:
+    name: Análisis SAST (CodeQL)
+    runs-on: ubuntu-latest
+    needs: test
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    steps:
+      - name: Descargar código
+        uses: actions/checkout@v4
+
+      - name: Inicializar CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: java-kotlin
+          build-mode: none
+
+      - name: Ejecutar análisis
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: "/language:java-kotlin"
+
+  # 4) Construir la imagen Docker (validación, sin publicar)
+  docker:
+    name: Construir imagen Docker
+    runs-on: ubuntu-latest
+    needs: analysis
+    steps:
+      - name: Descargar código
+        uses: actions/checkout@v4
+
+      - name: Descargar el jar compilado
+        uses: actions/download-artifact@v4
+        with:
+          name: holamundo-jar
+          path: target
+
+      - name: Configurar Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Construir imagen (sin push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: holamundo:ci
+
+      - name: Prueba rápida del contenedor
+        run: |
+          docker run -d --name hola -p 8080:8080 holamundo:ci
+          for i in $(seq 1 30); do
+            if curl -fs http://localhost:8080/ | grep -q "Hola Mundo"; then
+              echo "La aplicación responde correctamente"; exit 0
+            fi
+            sleep 2
+          done
+          echo "La aplicación no respondió"; docker logs hola; exit 1
+
+  # 5) Publicar la imagen en GitHub Packages (ghcr.io) solo desde main
+  publish:
+    name: Publicar en GitHub Packages
+    runs-on: ubuntu-latest
+    needs: docker
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Descargar código
+        uses: actions/checkout@v4
+
+      - name: Descargar el jar compilado
+        uses: actions/download-artifact@v4
+        with:
+          name: holamundo-jar
+          path: target
+
+      - name: Configurar Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login en ghcr.io
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Calcular nombre y tags de la imagen
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=latest
+            type=sha
+
+      - name: Construir y publicar
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
