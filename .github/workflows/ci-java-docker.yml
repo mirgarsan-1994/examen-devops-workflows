@@ -64,12 +64,47 @@ jobs:
       - name: Ejecutar tests
         run: mvn -B test
 
+      - name: Resumen de tests y cobertura
+        if: always()
+        run: |
+          {
+            echo "## Tests y cobertura (JaCoCo)"
+            echo
+            if [ -f target/site/jacoco/jacoco.csv ]; then
+              awk -F, 'NR>1 {im+=$4; ic+=$5; bm+=$6; bc+=$7; lm+=$8; lc+=$9}
+                function pct(c,m){ return (c+m)==0 ? "n/a" : sprintf("%.1f %%", 100*c/(c+m)) }
+                END {
+                  print "| Métrica | Cubierto | Total | Cobertura |"
+                  print "|---|---|---|---|"
+                  print "| Instrucciones | " ic " | " ic+im " | " pct(ic,im) " |"
+                  print "| Ramas | " bc " | " bc+bm " | " pct(bc,bm) " |"
+                  print "| Líneas | " lc " | " lc+lm " | " pct(lc,lm) " |"
+                }' target/site/jacoco/jacoco.csv
+            else
+              echo "No se generó el informe de JaCoCo. ¿Está el plugin en el pom.xml?"
+            fi
+            echo
+            if ls target/surefire-reports/*.txt >/dev/null 2>&1; then
+              echo "### Resultado de los tests"
+              echo '```'
+              cat target/surefire-reports/*.txt
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Subir resultados de los tests
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: surefire-reports
           path: target/surefire-reports/
+
+      - name: Subir informe de cobertura (HTML)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jacoco-report
+          path: target/site/jacoco/
 
   # 3) Análisis estático de seguridad / calidad (SAST) con una action: CodeQL
   analysis:
@@ -89,11 +124,55 @@ jobs:
         with:
           languages: java-kotlin
           build-mode: none
+          # Incluye además consultas de calidad (mantenibilidad/fiabilidad), no solo seguridad
+          queries: security-and-quality
 
       - name: Ejecutar análisis
         uses: github/codeql-action/analyze@v3
         with:
           category: "/language:java-kotlin"
+          output: sarif-results
+
+      - name: Resumen del análisis SAST
+        if: always()
+        run: |
+          SARIF=$(find sarif-results -name '*.sarif' | head -n 1)
+          {
+            echo "## Análisis SAST (CodeQL)"
+            echo
+            if [ -z "$SARIF" ]; then
+              echo "No se encontró el fichero SARIF."
+            else
+              TOTAL=$(jq '[.runs[].results[]] | length' "$SARIF")
+              echo "**Hallazgos totales: $TOTAL**"
+              echo
+              if [ "$TOTAL" -eq 0 ]; then
+                echo "No se han detectado vulnerabilidades ni problemas de calidad."
+              else
+                echo "| Severidad | Regla | Ubicación | Mensaje |"
+                echo "|---|---|---|---|"
+                jq -r '
+                  .runs[] as $run
+                  | $run.tool.driver.rules as $rules
+                  | $run.results[]
+                  | (.ruleId) as $id
+                  | ([$rules[]? | select(.id == $id)][0]) as $rule
+                  | "| " + (.level // $rule.defaultConfiguration.level // "note")
+                    + " | " + $id
+                    + " | " + (.locations[0].physicalLocation.artifactLocation.uri // "?")
+                    + ":" + ((.locations[0].physicalLocation.region.startLine // 0) | tostring)
+                    + " | " + (.message.text | gsub("\n"; " ") | gsub("\\|"; "/")) + " |"
+                ' "$SARIF"
+              fi
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Subir informe SARIF
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sast-sarif
+          path: sarif-results/
 
   # 4) Construir la imagen Docker (validación, sin publicar)
   docker:
